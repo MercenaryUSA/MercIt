@@ -868,7 +868,14 @@ impl SettingsUi {
             "Remember tool colour and size changes between captures",
             342,
         );
-        self.label(hi, p, "Changing a default resets remembered tool settings. Blur and pixelation are not secure; use Redact for sensitive information.", X0, 370, W - X0 - 16);
+        self.label(
+            hi,
+            p,
+            "Changing a default resets remembered tool settings.",
+            X0,
+            370,
+            W - X0 - 16,
+        );
         if let Some(c) = self.ctls.last() {
             let h = c.hwnd;
             if let Some(c) = self.ctls.last_mut() {

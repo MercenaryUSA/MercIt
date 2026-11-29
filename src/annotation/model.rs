@@ -63,8 +63,8 @@ impl Tool {
             Tool::Ellipse => "Ellipse",
             Tool::Text => "Text",
             Tool::Highlighter => "Highlighter",
-            Tool::Blur => "Blur - not secure, use Redact for sensitive data",
-            Tool::Pixelate => "Pixelate - not secure, use Redact for sensitive data",
+            Tool::Blur => "Blur",
+            Tool::Pixelate => "Pixelate",
             Tool::Redact => "Redact (solid, irreversible)",
         }
     }

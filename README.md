@@ -113,8 +113,14 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
+- `cargo test --release --test capture_desktop -- --ignored --nocapture`
+  captures the real desktop with both backends and fails if DXGI produces a
+  black, misplaced or mis-rotated monitor. Ignored by default because it needs
+  an interactive session and GPU; run it after touching capture code.
 - `cargo run --release --example capture_probe` compares capture backends and
   checks DXGI output against GDI per monitor (nothing is written to disk).
+- `cargo run --release --example dxgi_frames` prints what DXGI duplication
+  returns frame by frame (timing, `LastPresentTime`, brightness).
 - `cargo run --release --example ui_preview -- out.png 1.5` renders the overlay
   UI over a synthetic background, for visual checks without capturing the screen.
 - `cargo run --release --example settings_preview -- <dir>` opens the settings

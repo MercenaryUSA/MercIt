@@ -49,10 +49,16 @@ default, but how it is used matters more than which API:
 How it works (`src/win/capture.rs`):
 
 1. One persistent D3D11 device (see decision 3).
-2. Per capture, create a duplication object per output (1-5 ms each). The first
-   `AcquireNextFrame` after creation returns immediately. Re-acquiring on a
-   long-lived duplication **times out when nothing on screen changed**, which
-   is why duplication objects are *not* kept alive.
+2. Per capture, create a duplication object for every output first (~1 ms
+   each), then acquire. **The first frame after creation is empty**
+   (`LastPresentTime == 0`, an all-black texture); the full desktop image
+   arrives as the next frame 1-4 ms later, even on a static screen (measured
+   with `examples/dxgi_frames.rs`). Empty frames are skipped, with a 300 ms
+   deadline after which capture falls back to GDI, so a black frame is never
+   shown. Using the first frame was a real bug ("Automatic turns all monitors
+   black"); `tests/capture_desktop.rs` guards against it. Re-acquiring on a
+   long-lived duplication times out when nothing on screen changed, which is
+   why duplication objects are *not* kept alive.
 3. Each output texture is drawn with Direct2D into one desktop-sized GPU
    bitmap, applying the output's rotation. Portrait monitors return unrotated
    textures (e.g. 2560x1440 for a 1440x2560 monitor). The rotation transform

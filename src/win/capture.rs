@@ -19,6 +19,7 @@ use crate::geometry::RectI;
 use crate::image::ImageView;
 use crate::session::Monitor;
 use std::cell::OnceCell;
+use std::time::{Duration, Instant};
 use windows::core::{Error, Interface, Result, BOOL};
 use windows::Win32::Foundation::{E_FAIL, LPARAM, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_SIZE_U};
@@ -207,11 +208,26 @@ pub fn capture_dxgi(gpu: &Gpu) -> Result<Capture> {
             b: 0.0,
             a: 1.0,
         }));
+        // Create every duplication first: DWM then prepares each output's
+        // initial full frame in parallel while we wait for the first one.
         let mut result = Ok(());
+        let mut dups = Vec::with_capacity(gpu.outputs.len());
         for out in &gpu.outputs {
-            if let Err(e) = composite_output(gpu, out, vr) {
-                result = Err(e);
-                break;
+            match duplicate(gpu, out) {
+                Ok(d) => dups.push(d),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        let deadline = Instant::now() + FRAME_DEADLINE;
+        if result.is_ok() {
+            for (out, dup) in gpu.outputs.iter().zip(&dups) {
+                if let Err(e) = composite_output(gpu, out, dup, vr, deadline) {
+                    result = Err(e);
+                    break;
+                }
             }
         }
         dc.SetTransform(&identity());
@@ -246,22 +262,59 @@ fn identity() -> Matrix3x2 {
 
 /// Acquire one output's current frame and draw it, rotated into desktop
 /// orientation, at its place in the desktop bitmap.
-unsafe fn composite_output(gpu: &Gpu, out: &OutputInfo, vr: RECT) -> Result<()> {
-    let dup = match out.output.cast::<IDXGIOutput5>() {
+/// Upper bound for receiving every output's first real frame. Measured: 1-4 ms
+/// per output after creation. On timeout the caller falls back to GDI.
+const FRAME_DEADLINE: Duration = Duration::from_millis(300);
+
+unsafe fn duplicate(gpu: &Gpu, out: &OutputInfo) -> Result<IDXGIOutputDuplication> {
+    match out.output.cast::<IDXGIOutput5>() {
         // Requesting 8-bit BGRA makes DXGI convert HDR (FP16) desktops to SDR.
-        Ok(o5) => o5.DuplicateOutput1(&gpu.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])?,
-        Err(_) => out.output.DuplicateOutput(&gpu.device)?,
-    };
+        Ok(o5) => o5.DuplicateOutput1(&gpu.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]),
+        Err(_) => out.output.DuplicateOutput(&gpu.device),
+    }
+}
+
+/// Acquire the first frame that actually carries a desktop image.
+///
+/// The first frame delivered after creating a duplication is typically empty
+/// (`LastPresentTime == 0`, an all-black texture); the full desktop image
+/// arrives as the next frame a few milliseconds later, even when the screen is
+/// static. Frames without a desktop update are released and skipped.
+unsafe fn acquire_desktop_frame(
+    dup: &IDXGIOutputDuplication,
+    deadline: Instant,
+) -> Result<IDXGIResource> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::new(
+                DXGI_ERROR_WAIT_TIMEOUT,
+                "no desktop image from DXGI duplication",
+            ));
+        }
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut res: Option<IDXGIResource> = None;
+        dup.AcquireNextFrame(left.as_millis().max(1) as u32, &mut info, &mut res)?;
+        match res {
+            Some(r) if info.LastPresentTime != 0 => return Ok(r),
+            _ => {
+                let _ = dup.ReleaseFrame();
+            }
+        }
+    }
+}
+
+unsafe fn composite_output(
+    gpu: &Gpu,
+    out: &OutputInfo,
+    dup: &IDXGIOutputDuplication,
+    vr: RECT,
+    deadline: Instant,
+) -> Result<()> {
     let desc = dup.GetDesc();
-    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-    let mut res: Option<IDXGIResource> = None;
-    // The first frame after creating a duplication is available immediately.
-    dup.AcquireNextFrame(250, &mut info, &mut res)?;
+    let res = acquire_desktop_frame(dup, deadline)?;
     let r = (|| -> Result<()> {
-        let surface: IDXGISurface = res
-            .as_ref()
-            .ok_or_else(|| Error::new(E_FAIL, "no frame"))?
-            .cast()?;
+        let surface: IDXGISurface = res.cast()?;
         let bmp = gpu
             .dc
             .CreateBitmapFromDxgiSurface(&surface, Some(&props1(D2D1_BITMAP_OPTIONS_NONE)))?;

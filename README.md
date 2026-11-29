@@ -83,8 +83,9 @@ pixel size and no metadata.
 
 ## Settings
 
-Tray menu > **Settings...** (or `mercit.exe --settings`) opens a native
-settings window. Nothing is saved until you click **OK** or **Apply**, and
+Tray menu > **Settings...** (or `mercit.exe --settings`) opens a native,
+resizable settings window (it opens at its compact default size and can be
+enlarged or maximised; wide fields grow with it). Nothing is saved until you click **OK** or **Apply**, and
 the whole form is checked first; problems are explained and the offending
 field is focused.
 

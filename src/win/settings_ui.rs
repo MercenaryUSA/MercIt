@@ -33,6 +33,36 @@ thread_local! {
     /// can always be answered, even when it arrives synchronously while the
     /// app state is borrowed (hiding controls on a page switch does that).
     static BG_BRUSH: Cell<HBRUSH> = const { Cell::new(HBRUSH(std::ptr::null_mut())) };
+    /// Field brush and colours, for the same reason (dark mode only).
+    static FALLBACK: Cell<Option<(bool, HBRUSH, COLORREF, COLORREF)>> = const { Cell::new(None) };
+}
+
+/// WM_CTLCOLOR* answer used when the app state is busy (re-entrant paint, e.g.
+/// during creation or a theme switch): window/field colours without the
+/// per-control details (swatches, error text), which the next paint restores.
+pub fn fallback_ctl_color(msg: u32, hdc: HDC) -> Option<HBRUSH> {
+    let bg = BG_BRUSH.with(|b| b.get());
+    let (dark, field, text, field_color) = FALLBACK.with(|f| f.get())?;
+    if bg.is_invalid() {
+        return None;
+    }
+    unsafe {
+        match msg {
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                if !dark {
+                    return None;
+                }
+                SetTextColor(hdc, text);
+                SetBkColor(hdc, field_color);
+                Some(field)
+            }
+            _ => {
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, text);
+                Some(bg)
+            }
+        }
+    }
 }
 
 /// Erase the settings window background. Returns false if no brush is set.
@@ -92,12 +122,60 @@ enum Kind {
     UpDown,
 }
 
+/// How a control follows the window when it is resized beyond the base
+/// layout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    Fixed,
+    /// Grows with the width (full-width text, path fields).
+    StretchX,
+    /// Grows with the height (category list).
+    StretchY,
+    /// Stays at the right edge.
+    MoveX,
+    /// Stays in the bottom-right corner (OK / Cancel / Apply).
+    MoveXY,
+}
+
 struct Ctl {
     hwnd: HWND,
     page: Option<usize>,
     rect: (i32, i32, i32, i32),
     updown_for: Option<HWND>,
     kind: Kind,
+    anchor: Anchor,
+}
+
+/// Window style: resizable (thick frame, maximise) dialog-like window.
+const WINDOW_STYLE_SETTINGS: WINDOW_STYLE = WINDOW_STYLE(
+    WS_OVERLAPPED.0
+        | WS_CAPTION.0
+        | WS_SYSMENU.0
+        | WS_MINIMIZEBOX.0
+        | WS_MAXIMIZEBOX.0
+        | WS_THICKFRAME.0
+        | WS_CLIPCHILDREN.0,
+);
+
+/// Smallest window size: the base layout at the window's DPI.
+pub fn min_track_size(hwnd: HWND) -> (i32, i32) {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let mut r = RECT {
+            left: 0,
+            top: 0,
+            right: sc(W, dpi),
+            bottom: sc(H, dpi),
+        };
+        let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(
+            &mut r,
+            WINDOW_STYLE_SETTINGS,
+            false,
+            WS_EX_CONTROLPARENT,
+            dpi,
+        );
+        (r.right - r.left, r.bottom - r.top)
+    }
 }
 
 /// Window colours for the current mode.
@@ -297,23 +375,12 @@ impl SettingsUi {
         hk: [HotkeyState; 4],
     ) -> windows::core::Result<Self> {
         unsafe {
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+            let style = WINDOW_STYLE_SETTINGS;
             let ex = WS_EX_CONTROLPARENT;
-            let hwnd = CreateWindowExW(
-                ex,
-                CLASS,
-                w!("MercIt Settings"),
-                style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                100,
-                100,
-                None,
-                None,
-                Some(hinst),
-                None,
-            )?;
-            // Size for the DPI of the monitor the window will appear on.
+            // Size for the DPI of the monitor the window will appear on, and
+            // create it there directly. Creating it elsewhere and moving it
+            // triggers WM_DPICHANGED, whose suggested size would be applied on
+            // top of an already-scaled size.
             let mon = MonitorFromPoint(super::system::cursor_pos(), MONITOR_DEFAULTTONEAREST);
             let (mut dpi, mut dy) = (96u32, 96u32);
             let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
@@ -332,15 +399,20 @@ impl SettingsUi {
                 windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut r, style, false, ex, dpi);
             let (ww, wh) = (r.right - r.left, r.bottom - r.top);
             let wa = mi.rcWork;
-            let _ = SetWindowPos(
-                hwnd,
-                None,
+            let hwnd = CreateWindowExW(
+                ex,
+                CLASS,
+                w!("MercIt Settings"),
+                style,
                 wa.left + (wa.right - wa.left - ww) / 2,
                 wa.top + (wa.bottom - wa.top - wh) / 2,
                 ww,
                 wh,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+                None,
+                None,
+                Some(hinst),
+                None,
+            )?;
             let dpi = GetDpiForWindow(hwnd).max(96);
             let (font, title_font) = fonts(dpi);
             let mut ui = SettingsUi {
@@ -396,6 +468,7 @@ impl SettingsUi {
             }
             ui.load(s);
             ui.set_hotkey_status(hk);
+            ui.layout();
             ui.show_page(0);
             // Before showing, so the window never flashes light.
             ui.set_dark(super::system::dark_mode(s.theme));
@@ -448,12 +521,24 @@ impl SettingsUi {
             _ if style.0 & 0xF == BS_AUTOCHECKBOX as u32 => Kind::Check,
             _ => Kind::Button,
         };
+        let right = rect.0 + rect.2;
+        let anchor = match id {
+            ID_NAV => Anchor::StretchY,
+            x if x == IDOK.0 || x == IDCANCEL.0 || x == ID_APPLY => Anchor::MoveXY,
+            ID_BROWSE | ID_RESET_KEYS => Anchor::MoveX,
+            // Wide text fields (save folder, file name pattern), not the small
+            // one-letter tool key boxes that also sit near the right edge.
+            _ if kind == Kind::Edit && rect.2 >= 200 && right >= W - 16 - 100 => Anchor::StretchX,
+            _ if matches!(kind, Kind::Static | Kind::Check) && right == W - 16 => Anchor::StretchX,
+            _ => Anchor::Fixed,
+        };
         self.ctls.push(Ctl {
             hwnd: h,
             page,
             rect,
             updown_for: None,
             kind,
+            anchor,
         });
         h
     }
@@ -1117,6 +1202,8 @@ impl SettingsUi {
             self.bg_brush = CreateSolidBrush(self.colors_now.bg);
             self.field_brush = CreateSolidBrush(self.colors_now.field);
             BG_BRUSH.with(|b| b.set(self.bg_brush));
+            let c = self.colors_now;
+            FALLBACK.with(|f| f.set(Some((dark, self.field_brush, c.text, c.field))));
             let on: windows::core::BOOL = dark.into();
             let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
                 self.hwnd,
@@ -1425,22 +1512,6 @@ impl SettingsUi {
         self.font = f;
         self.title_font = t;
         for c in &self.ctls {
-            let (x, y, w, h) = c.rect;
-            unsafe {
-                if let Some(buddy) = c.updown_for {
-                    send(c.hwnd, UDM_SETBUDDY, buddy.0 as usize, 0);
-                } else {
-                    let _ = SetWindowPos(
-                        c.hwnd,
-                        None,
-                        sc(x, dpi),
-                        sc(y, dpi),
-                        sc(w, dpi),
-                        sc(h, dpi),
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-            }
             let is_title = c.rect.1 == 12 && c.rect.3 == 34;
             send(
                 c.hwnd,
@@ -1451,6 +1522,51 @@ impl SettingsUi {
         }
         if let Some(nav) = self.ctls.first() {
             send(nav.hwnd, LB_SETITEMHEIGHT, 0, sc(28, dpi) as isize);
+        }
+        self.layout();
+    }
+
+    /// Position every control for the current client size and DPI: the base
+    /// layout scaled to the DPI, plus any extra space distributed by anchor.
+    pub fn layout(&self) {
+        let d = self.dpi;
+        let mut cr = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut cr);
+        }
+        let dx = (cr.right - sc(W, d)).max(0);
+        let dy = (cr.bottom - sc(H, d)).max(0);
+        for c in self.ctls.iter().filter(|c| c.updown_for.is_none()) {
+            let (x, y, w, h) = (
+                sc(c.rect.0, d),
+                sc(c.rect.1, d),
+                sc(c.rect.2, d),
+                sc(c.rect.3, d),
+            );
+            let (x, y, w, h) = match c.anchor {
+                Anchor::Fixed => (x, y, w, h),
+                Anchor::StretchX => (x, y, w + dx, h),
+                Anchor::StretchY => (x, y, w, h + dy),
+                Anchor::MoveX => (x + dx, y, w, h),
+                Anchor::MoveXY => (x + dx, y + dy, w, h),
+            };
+            unsafe {
+                let _ = SetWindowPos(c.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        // Up-down buttons re-attach to their (possibly moved) edit boxes.
+        for c in self.ctls.iter().filter(|c| c.updown_for.is_some()) {
+            if let Some(buddy) = c.updown_for {
+                send(c.hwnd, UDM_SETBUDDY, buddy.0 as usize, 0);
+            }
+        }
+        unsafe {
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
         }
     }
 
@@ -1480,6 +1596,7 @@ impl Drop for SettingsUi {
                 let _ = DestroyIcon(*i);
             }
             BG_BRUSH.with(|b| b.set(HBRUSH::default()));
+            FALLBACK.with(|f| f.set(None));
             for b in [self.bg_brush, self.field_brush] {
                 if !b.is_invalid() {
                     let _ = DeleteObject(b.into());

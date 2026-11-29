@@ -1594,13 +1594,16 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let hdc = windows::Win32::Graphics::Gdi::HDC(wp.0 as *mut _);
             let ctl = HWND(lp.0 as *mut _);
-            match with_app(|a| {
+            let brush = match with_app(|a| {
                 a.settings_ui
                     .as_ref()
                     .and_then(|u| u.ctl_color(msg, hdc, ctl))
-            })
-            .flatten()
-            {
+            }) {
+                Some(b) => b,
+                // App state busy (re-entrant paint): never fall back to white.
+                None => settings_ui::fallback_ctl_color(msg, hdc),
+            };
+            match brush {
                 Some(b) => LRESULT(b.0 as isize),
                 None => DefWindowProcW(hwnd, msg, wp, lp),
             }
@@ -1653,11 +1656,18 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_DPICHANGED => {
             let dpi = (wp.0 & 0xFFFF) as u32;
-            with_app(|a| {
+            let ready = with_app(|a| {
                 if let Some(u) = &mut a.settings_ui {
                     u.rescale(dpi);
+                    true
+                } else {
+                    false
                 }
             });
+            if ready != Some(true) {
+                // Still being created: its size is already right for this DPI.
+                return LRESULT(0);
+            }
             let r = &*(lp.0 as *const RECT);
             let _ = SetWindowPos(
                 hwnd,
@@ -1668,6 +1678,20 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 r.bottom - r.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            with_app(|a| {
+                if let Some(u) = &a.settings_ui {
+                    u.layout();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lp.0 as *mut MINMAXINFO);
+            let (w, h) = settings_ui::min_track_size(hwnd);
+            mmi.ptMinTrackSize = POINT { x: w, y: h };
             LRESULT(0)
         }
         WM_CLOSE => {

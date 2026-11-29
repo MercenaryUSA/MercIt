@@ -169,7 +169,10 @@ The settings window uses standard Win32 controls (list box navigation, check
 boxes, combo boxes, edit boxes with up-down buttons, the system colour and
 folder pickers) instead of a GUI framework: no extra dependencies, native
 look, ~1000 lines. It scales per monitor (`WM_DPICHANGED` re-lays out from a
-96-dpi base layout and recreates fonts), supports Tab/Enter/Esc via
+96-dpi base layout and recreates fonts; the window is created directly on its
+target monitor so creation never triggers a DPI change), is resizable (each
+control has an anchor: fixed, stretch, or pinned right / bottom-right; the
+base layout is the minimum size), supports Tab/Enter/Esc via
 `IsDialogMessage`, and only ever edits a copy: OK/Apply validate the entire
 form, then save atomically and apply (re-register shortcuts, startup registry,
 graphics-device policy). Shortcut conflicts are detected by actually

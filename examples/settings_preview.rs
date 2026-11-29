@@ -15,22 +15,41 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 thread_local!(static UI: RefCell<Option<SettingsUi>> = const { RefCell::new(None) });
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if m == WM_CTLCOLORSTATIC || m == WM_CTLCOLORBTN {
-        let r = UI.with(|u| {
-            u.try_borrow().ok().and_then(|u| {
-                u.as_ref()
-                    .map(|u| u.ctl_color(HDC(w.0 as _), HWND(l.0 as _)))
-            })
-        });
-        if let Some(b) = r {
-            return LRESULT(b.0 as isize);
+    let ui = |f: &dyn Fn(&SettingsUi) -> Option<LRESULT>| {
+        UI.with(|u| u.try_borrow().ok().and_then(|u| u.as_ref().and_then(f)))
+    };
+    let r = match m {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => ui(&|u| {
+            u.ctl_color(m, HDC(w.0 as _), HWND(l.0 as _))
+                .map(|b| LRESULT(b.0 as isize))
+        }),
+        WM_ERASEBKGND => {
+            mercit::win::settings_ui::erase_background(h, HDC(w.0 as _)).then_some(LRESULT(1))
         }
+        WM_NOTIFY => ui(&|u| {
+            let hdr = &*(l.0 as *const windows::Win32::UI::Controls::NMHDR);
+            if hdr.code == windows::Win32::UI::Controls::NM_CUSTOMDRAW {
+                u.custom_draw(&*(l.0 as *const windows::Win32::UI::Controls::NMCUSTOMDRAW))
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    };
+    if let Some(r) = r {
+        return r;
     }
     DefWindowProcW(h, m, w, l)
 }
 
 fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| ".".into());
+    // Optional second argument: light | dark | system (default system).
+    let theme = match std::env::args().nth(2).as_deref() {
+        Some("dark") => mercit::settings::Theme::Dark,
+        Some("light") | Some("toggle") => mercit::settings::Theme::Light,
+        _ => mercit::settings::Theme::System,
+    };
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(
             None,
@@ -48,6 +67,7 @@ fn main() {
         RegisterClassExW(&wc);
         let s = Settings {
             hotkey_desktop: mercit::hotkey::HotkeySpec::parse("Ctrl+Shift+D").ok(),
+            theme,
             ..Settings::default()
         };
         let ui = SettingsUi::create(
@@ -64,6 +84,11 @@ fn main() {
         let hwnd = ui.hwnd;
         UI.with(|u| *u.borrow_mut() = Some(ui));
         let gfx = Gfx::new().unwrap();
+        // "toggle": start light, then switch to dark on the open window.
+        let toggle = std::env::args().nth(2).as_deref() == Some("toggle");
+        if toggle {
+            UI.with(|u| u.borrow_mut().as_mut().unwrap().set_dark(true));
+        }
         for page in 0..5 {
             UI.with(|u| u.borrow_mut().as_mut().unwrap().show_page(page));
             let mut msg = MSG::default();
@@ -102,7 +127,16 @@ fn main() {
             let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(mdc);
             ReleaseDC(None, wdc);
-            let path = format!("{dir}/settings_page{page}.png");
+            let path = format!(
+                "{dir}/settings_{}{page}.png",
+                if toggle {
+                    "toggled"
+                } else if theme == mercit::settings::Theme::Dark {
+                    "dark"
+                } else {
+                    "light"
+                }
+            );
             std::fs::write(&path, encode(&gfx, &img, ImageFormat::Png, 100).unwrap()).unwrap();
             println!("wrote {path}");
         }

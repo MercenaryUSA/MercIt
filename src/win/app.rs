@@ -23,7 +23,7 @@ use crate::geometry::{PointF, RectI};
 use crate::hotkey::HotkeySpec;
 use crate::session::{Command, CursorKind, Key, Mods, Outcome, Phase, Session};
 use crate::settings::state::{default_prefs, ToolState};
-use crate::settings::{write_atomic, CaptureAction, CaptureBackend, ImageFormat, Settings, Theme};
+use crate::settings::{write_atomic, CaptureAction, CaptureBackend, ImageFormat, Settings};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -824,11 +824,7 @@ impl App {
             self.end_session(false);
             return;
         }
-        let light = match self.settings.theme {
-            Theme::Light => true,
-            Theme::Dark => false,
-            Theme::System => system::system_uses_light_theme(),
-        };
+        let light = !system::dark_mode(self.settings.theme);
         let (Some(active), Some(s), Some(gpu)) = (&mut self.active, &mut self.surface, &self.gpu)
         else {
             return;
@@ -1595,13 +1591,65 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             settings_command(hwnd, id, code, HWND(lp.0 as *mut _));
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let hdc = windows::Win32::Graphics::Gdi::HDC(wp.0 as *mut _);
             let ctl = HWND(lp.0 as *mut _);
-            match with_app(|a| a.settings_ui.as_ref().map(|u| u.ctl_color(hdc, ctl))).flatten() {
+            match with_app(|a| {
+                a.settings_ui
+                    .as_ref()
+                    .and_then(|u| u.ctl_color(msg, hdc, ctl))
+            })
+            .flatten()
+            {
                 Some(b) => LRESULT(b.0 as isize),
                 None => DefWindowProcW(hwnd, msg, wp, lp),
             }
+        }
+        WM_ERASEBKGND => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wp.0 as *mut _);
+            if settings_ui::erase_background(hwnd, hdc) {
+                LRESULT(1)
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_NOTIFY => {
+            let hdr = &*(lp.0 as *const windows::Win32::UI::Controls::NMHDR);
+            if hdr.code == windows::Win32::UI::Controls::NM_CUSTOMDRAW {
+                let cd = &*(lp.0 as *const windows::Win32::UI::Controls::NMCUSTOMDRAW);
+                if let Some(r) =
+                    with_app(|a| a.settings_ui.as_ref().and_then(|u| u.custom_draw(cd))).flatten()
+                {
+                    return r;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_SETTINGCHANGE => {
+            // Follow Windows' light/dark switch when the theme is "Follow Windows".
+            let area = if lp.0 != 0 {
+                windows::core::PCWSTR(lp.0 as *const u16)
+                    .to_string()
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if area == "ImmersiveColorSet" {
+                with_app(|a| {
+                    let dark = system::dark_mode(
+                        a.settings_ui
+                            .as_ref()
+                            .map(|u| u.selected_theme())
+                            .unwrap_or(a.settings.theme),
+                    );
+                    if let Some(u) = &mut a.settings_ui {
+                        if u.is_dark() != dark {
+                            u.set_dark(dark);
+                        }
+                    }
+                });
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_DPICHANGED => {
             let dpi = (wp.0 & 0xFFFF) as u32;
@@ -1767,8 +1815,15 @@ fn settings_command(hwnd: HWND, id: i32, code: u32, ctl: HWND) {
         }
         _ if code == CBN_SELCHANGE => {
             with_app(|a| {
-                if let Some(u) = &a.settings_ui {
+                if let Some(u) = &mut a.settings_ui {
                     u.update_preview();
+                    // Preview the theme immediately; Cancel restores it on reopen.
+                    if u.is_theme_combo(ctl) {
+                        let dark = system::dark_mode(u.selected_theme());
+                        if u.is_dark() != dark {
+                            u.set_dark(dark);
+                        }
+                    }
                 }
             });
         }

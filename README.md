@@ -90,7 +90,7 @@ field is focused.
 
 | Page | Contents |
 |---|---|
-| General | Launch at Windows startup, notifications, capture sound, toolbar visibility, remember last tool, default tool, what a tray-icon click captures, toolbar theme |
+| General | Launch at Windows startup, notifications, capture sound, toolbar visibility, remember last tool, default tool, what a tray-icon click captures, theme (Follow Windows / Light / Dark: applies to this window and the capture toolbar, previews instantly, and follows Windows' own light/dark switch when set to Follow Windows) |
 | Shortcuts | Global shortcuts (typed as text, e.g. `Ctrl+Shift+S`, `Win+Shift+X`, `PrintScreen`; empty disables) with a live status next to each: *Active*, *Disabled* or *Already in use* by another app. Per-tool annotation keys. Restore defaults. |
 | Annotation | Drawing, highlighter and redaction colours (Windows colour picker), stroke width, highlighter width, blur intensity, pixel size, text size, remember tool changes |
 | Output | Format, JPEG quality, save folder (Browse), file name pattern with a live example, auto-save, copy after save, PNG on clipboard |
@@ -143,8 +143,6 @@ console window, embedded icon, manifest and version information, portable
 single-file exe). **Not done yet:**
 
 - **Installer.** MercIt is a portable exe; an installer hasn't been evaluated.
-- **The settings window is light-themed only.** Win32 controls don't support
-  dark mode officially; the theme setting applies to the capture toolbar.
 - **Text editing is append-only** (no caret movement or selection inside text).
 - Not verified on this machine: HDR displays, Remote Desktop, Windows 10,
   hybrid-GPU laptops (see the manual checklist).

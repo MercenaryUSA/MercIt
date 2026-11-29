@@ -29,6 +29,24 @@ pub const CLASS: PCWSTR = w!("MercIt.Settings");
 thread_local! {
     /// The open settings window (for IsDialogMessage in the message loop).
     pub static SETTINGS_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// Window background brush. Kept outside the app state so WM_ERASEBKGND
+    /// can always be answered, even when it arrives synchronously while the
+    /// app state is borrowed (hiding controls on a page switch does that).
+    static BG_BRUSH: Cell<HBRUSH> = const { Cell::new(HBRUSH(std::ptr::null_mut())) };
+}
+
+/// Erase the settings window background. Returns false if no brush is set.
+pub fn erase_background(hwnd: HWND, hdc: HDC) -> bool {
+    let brush = BG_BRUSH.with(|b| b.get());
+    if brush.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let mut r = RECT::default();
+        let _ = GetClientRect(hwnd, &mut r);
+        FillRect(hdc, &r, brush);
+    }
+    true
 }
 
 pub const ID_NAV: i32 = 100;
@@ -63,11 +81,58 @@ pub enum HotkeyState {
     InUse,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Static,
+    Button,
+    Check,
+    Edit,
+    Combo,
+    List,
+    UpDown,
+}
+
 struct Ctl {
     hwnd: HWND,
     page: Option<usize>,
     rect: (i32, i32, i32, i32),
     updown_for: Option<HWND>,
+    kind: Kind,
+}
+
+/// Window colours for the current mode.
+#[derive(Clone, Copy)]
+struct Colors {
+    bg: COLORREF,
+    text: COLORREF,
+    field: COLORREF,
+    disabled: COLORREF,
+    error: COLORREF,
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
+}
+
+/// Matches the Windows 11 dark palette used by Settings and File Explorer.
+const DARK: Colors = Colors {
+    bg: rgb(0x20, 0x20, 0x20),
+    text: rgb(0xF2, 0xF2, 0xF2),
+    field: rgb(0x2D, 0x2D, 0x2D),
+    disabled: rgb(0x80, 0x80, 0x80),
+    error: rgb(0xFF, 0x99, 0xA4),
+};
+
+fn light_colors() -> Colors {
+    unsafe {
+        Colors {
+            bg: COLORREF(GetSysColor(COLOR_WINDOW)),
+            text: COLORREF(GetSysColor(COLOR_WINDOWTEXT)),
+            field: COLORREF(GetSysColor(COLOR_WINDOW)),
+            disabled: COLORREF(GetSysColor(COLOR_GRAYTEXT)),
+            error: rgb(0xC4, 0x20, 0x00),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,6 +153,10 @@ pub struct SettingsUi {
     title_font: HFONT,
     icons: Vec<HICON>,
     page: usize,
+    dark: bool,
+    colors_now: Colors,
+    bg_brush: HBRUSH,
+    field_brush: HBRUSH,
     // General
     startup: HWND,
     notify: HWND,
@@ -282,6 +351,10 @@ impl SettingsUi {
                 title_font,
                 icons: Vec::new(),
                 page: 0,
+                dark: false,
+                colors_now: light_colors(),
+                bg_brush: HBRUSH::default(),
+                field_brush: HBRUSH::default(),
                 startup: HWND::default(),
                 notify: HWND::default(),
                 sound: HWND::default(),
@@ -324,6 +397,8 @@ impl SettingsUi {
             ui.load(s);
             ui.set_hotkey_status(hk);
             ui.show_page(0);
+            // Before showing, so the window never flashes light.
+            ui.set_dark(super::system::dark_mode(s.theme));
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
             SETTINGS_HWND.with(|c| c.set(hwnd));
@@ -364,11 +439,21 @@ impl SettingsUi {
             .unwrap_or_default()
         };
         send(h, WM_SETFONT, self.font.0 as usize, 0);
+        let kind = match unsafe { class.to_string() }.unwrap_or_default().as_str() {
+            "STATIC" => Kind::Static,
+            "EDIT" => Kind::Edit,
+            "COMBOBOX" => Kind::Combo,
+            "LISTBOX" => Kind::List,
+            "msctls_updown32" => Kind::UpDown,
+            _ if style.0 & 0xF == BS_AUTOCHECKBOX as u32 => Kind::Check,
+            _ => Kind::Button,
+        };
         self.ctls.push(Ctl {
             hwnd: h,
             page,
             rect,
             updown_for: None,
+            kind,
         });
         h
     }
@@ -583,13 +668,7 @@ impl SettingsUi {
         self.default_tool = self.combo(hi, p, "Default tool:", 212, &tools);
         let actions: Vec<&str> = CaptureAction::ALL.iter().map(|a| a.label()).collect();
         self.tray_click = self.combo(hi, p, "Tray icon click:", 248, &actions);
-        self.theme = self.combo(
-            hi,
-            p,
-            "Toolbar theme:",
-            284,
-            &["Follow Windows", "Light", "Dark"],
-        );
+        self.theme = self.combo(hi, p, "Theme:", 284, &["Follow Windows", "Light", "Dark"]);
 
         // Shortcuts
         let p = P_KEYS;
@@ -781,7 +860,7 @@ impl SettingsUi {
         self.keep_gpu = self.check(
             hi,
             p,
-            "&Keep the graphics device ready between captures (much faster, uses more memory)",
+            "&Keep the graphics device ready (much faster captures, uses more memory)",
             100,
         );
         self.diagnostics = self.check(
@@ -838,12 +917,22 @@ impl SettingsUi {
 
     pub fn show_page(&mut self, page: usize) {
         self.page = page;
-        for c in &self.ctls {
-            if let Some(p) = c.page {
-                unsafe {
+        unsafe {
+            // Batch the switch: no painting until every control is shown or
+            // hidden, then one full repaint.
+            send(self.hwnd, WM_SETREDRAW, 0, 0);
+            for c in &self.ctls {
+                if let Some(p) = c.page {
                     let _ = ShowWindow(c.hwnd, if p == page { SW_SHOW } else { SW_HIDE });
                 }
             }
+            send(self.hwnd, WM_SETREDRAW, 1, 0);
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
         }
     }
 
@@ -919,6 +1008,14 @@ impl SettingsUi {
         );
         set_checked(self.keep_gpu, s.keep_gpu_device);
         set_checked(self.diagnostics, s.diagnostics);
+        // Keep the appearance in step with the theme shown in the form
+        // (Restore defaults, Reload from file).
+        if !self.bg_brush.is_invalid() {
+            let dark = super::system::dark_mode(s.theme);
+            if dark != self.dark {
+                self.set_dark(dark);
+            }
+        }
     }
 
     pub fn load_keys(&mut self, s: &Settings) {
@@ -1006,20 +1103,187 @@ impl SettingsUi {
         get_text(self.save_dir)
     }
 
-    /// Colours for WM_CTLCOLORSTATIC: swatches, red conflict text, window bg.
-    pub fn ctl_color(&self, hdc: HDC, ctl: HWND) -> HBRUSH {
+    /// Switch between the light and dark appearance: title bar, control
+    /// themes (Windows' own dark variants), and the colours used below.
+    pub fn set_dark(&mut self, dark: bool) {
+        self.dark = dark;
+        self.colors_now = if dark { DARK } else { light_colors() };
         unsafe {
-            if let Some(i) = self.swatches.iter().position(|s| *s == ctl) {
-                return self.brushes[i];
-            }
-            SetBkMode(hdc, TRANSPARENT);
-            if let Some(i) = self.hk_status.iter().position(|s| *s == ctl) {
-                if self.hk_error[i] {
-                    SetTextColor(hdc, COLORREF(0x0000_20C4));
+            for b in [self.bg_brush, self.field_brush] {
+                if !b.is_invalid() {
+                    let _ = DeleteObject(b.into());
                 }
             }
-            GetSysColorBrush(COLOR_WINDOW)
+            self.bg_brush = CreateSolidBrush(self.colors_now.bg);
+            self.field_brush = CreateSolidBrush(self.colors_now.field);
+            BG_BRUSH.with(|b| b.set(self.bg_brush));
+            let on: windows::core::BOOL = dark.into();
+            let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                self.hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &on as *const _ as *const _,
+                4,
+            );
+            for c in &self.ctls {
+                if c.kind == Kind::List {
+                    // The sunken edge renders bright white on dark; the list's
+                    // panel colour separates it instead.
+                    let ex = GetWindowLongPtrW(c.hwnd, GWL_EXSTYLE);
+                    let edge = WS_EX_CLIENTEDGE.0 as isize;
+                    let ex = if dark { ex & !edge } else { ex | edge };
+                    SetWindowLongPtrW(c.hwnd, GWL_EXSTYLE, ex);
+                    let _ = SetWindowPos(
+                        c.hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                let theme = match c.kind {
+                    Kind::Static => continue,
+                    Kind::Edit | Kind::Combo => w!("DarkMode_CFD"),
+                    Kind::Button | Kind::Check | Kind::List | Kind::UpDown => {
+                        w!("DarkMode_Explorer")
+                    }
+                };
+                let _ = if dark {
+                    SetWindowTheme(c.hwnd, theme, PCWSTR::null())
+                } else {
+                    SetWindowTheme(c.hwnd, PCWSTR::null(), PCWSTR::null())
+                };
+            }
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
         }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.dark
+    }
+
+    /// The theme currently selected in the form (for a live preview).
+    pub fn selected_theme(&self) -> Theme {
+        [Theme::System, Theme::Light, Theme::Dark][combo_sel(self.theme).min(2)]
+    }
+
+    pub fn is_theme_combo(&self, h: HWND) -> bool {
+        h == self.theme
+    }
+
+    /// Colours for the WM_CTLCOLOR* messages. `None` means default handling.
+    pub fn ctl_color(&self, msg: u32, hdc: HDC, ctl: HWND) -> Option<HBRUSH> {
+        let c = self.colors_now;
+        unsafe {
+            if let Some(i) = self.swatches.iter().position(|s| *s == ctl) {
+                return Some(self.brushes[i]);
+            }
+            match msg {
+                WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                    if !self.dark {
+                        return None;
+                    }
+                    SetTextColor(hdc, c.text);
+                    SetBkColor(hdc, c.field);
+                    Some(self.field_brush)
+                }
+                _ => {
+                    SetBkMode(hdc, TRANSPARENT);
+                    let error = self
+                        .hk_status
+                        .iter()
+                        .position(|s| *s == ctl)
+                        .is_some_and(|i| self.hk_error[i]);
+                    SetTextColor(hdc, if error { c.error } else { c.text });
+                    Some(self.bg_brush)
+                }
+            }
+        }
+    }
+
+    /// NM_CUSTOMDRAW for check boxes in dark mode. Themed check boxes keep
+    /// black text in dark mode, so the box is drawn with the dark theme and the
+    /// label is drawn here in the light text colour.
+    pub fn custom_draw(&self, cd: &NMCUSTOMDRAW) -> Option<LRESULT> {
+        let h = cd.hdr.hwndFrom;
+        if !self.dark
+            || cd.dwDrawStage != CDDS_PREPAINT
+            || !self
+                .ctls
+                .iter()
+                .any(|c| c.hwnd == h && c.kind == Kind::Check)
+        {
+            return None;
+        }
+        unsafe {
+            let hdc = cd.hdc;
+            let rc = cd.rc;
+            FillRect(hdc, &rc, self.bg_brush);
+            let st = cd.uItemState;
+            let disabled = st.0 & CDIS_DISABLED.0 != 0;
+            let checked = checked(h);
+            let base = if checked {
+                CBS_CHECKEDNORMAL.0
+            } else {
+                CBS_UNCHECKEDNORMAL.0
+            };
+            let state = base
+                + if disabled {
+                    3
+                } else if st.0 & CDIS_SELECTED.0 != 0 {
+                    2
+                } else if st.0 & CDIS_HOT.0 != 0 {
+                    1
+                } else {
+                    0
+                };
+            let theme = OpenThemeData(Some(h), w!("Button"));
+            let size = GetThemePartSize(theme, Some(hdc), BP_CHECKBOX.0, state, None, TS_DRAW)
+                .unwrap_or(SIZE {
+                    cx: sc(13, self.dpi),
+                    cy: sc(13, self.dpi),
+                });
+            let top = rc.top + (rc.bottom - rc.top - size.cy) / 2;
+            let bx = RECT {
+                left: rc.left,
+                top,
+                right: rc.left + size.cx,
+                bottom: top + size.cy,
+            };
+            let _ = DrawThemeBackground(theme, hdc, BP_CHECKBOX.0, state, &bx, None);
+            let _ = CloseThemeData(theme);
+
+            let old = SelectObject(hdc, self.font.into());
+            SetBkMode(hdc, TRANSPARENT);
+            let c = self.colors_now;
+            SetTextColor(hdc, if disabled { c.disabled } else { c.text });
+            let mut text: Vec<u16> = get_text(h).encode_utf16().collect();
+            let mut tr = RECT {
+                left: bx.right + sc(8, self.dpi),
+                ..rc
+            };
+            let mut fmt = DT_SINGLELINE | DT_VCENTER | DT_LEFT;
+            if st.0 & CDIS_SHOWKEYBOARDCUES.0 == 0 {
+                fmt |= DT_HIDEPREFIX;
+            }
+            DrawTextW(hdc, &mut text, &mut tr, fmt);
+            if st.0 & CDIS_FOCUS.0 != 0 {
+                let mut fr = tr;
+                DrawTextW(hdc, &mut text, &mut fr, fmt | DT_CALCRECT);
+                let h_text = fr.bottom - fr.top;
+                fr.top = rc.top + (rc.bottom - rc.top - h_text) / 2;
+                fr.bottom = fr.top + h_text;
+                let _ = DrawFocusRect(hdc, &fr.inflate_by(2));
+            }
+            SelectObject(hdc, old);
+        }
+        Some(LRESULT(CDRF_SKIPDEFAULT as isize))
     }
 
     /// Read and validate the form. On error returns the page, the control to
@@ -1215,8 +1479,28 @@ impl Drop for SettingsUi {
             for i in &self.icons {
                 let _ = DestroyIcon(*i);
             }
+            BG_BRUSH.with(|b| b.set(HBRUSH::default()));
+            for b in [self.bg_brush, self.field_brush] {
+                if !b.is_invalid() {
+                    let _ = DeleteObject(b.into());
+                }
+            }
         }
         SETTINGS_HWND.with(|c| c.set(HWND::default()));
+    }
+}
+
+trait Inflate {
+    fn inflate_by(self, d: i32) -> RECT;
+}
+impl Inflate for RECT {
+    fn inflate_by(self, d: i32) -> RECT {
+        RECT {
+            left: self.left - d,
+            top: self.top - d,
+            right: self.right + d,
+            bottom: self.bottom + d,
+        }
     }
 }
 

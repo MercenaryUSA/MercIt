@@ -42,6 +42,15 @@ pub fn set_launch_at_startup(enabled: bool) -> windows::core::Result<()> {
     }
 }
 
+/// Whether MercIt UI should be dark for the given theme setting.
+pub fn dark_mode(theme: crate::settings::Theme) -> bool {
+    match theme {
+        crate::settings::Theme::Dark => true,
+        crate::settings::Theme::Light => false,
+        crate::settings::Theme::System => !system_uses_light_theme(),
+    }
+}
+
 /// True if Windows apps are set to light mode.
 pub fn system_uses_light_theme() -> bool {
     let mut value: u32 = 0;

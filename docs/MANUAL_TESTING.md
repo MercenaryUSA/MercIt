@@ -71,5 +71,8 @@ Dev machine: Windows 11, 4 monitors (3840x2160 @150 % primary, two portrait
 | 44 | Settings: set a shortcut owned by another app | "Already in use" in red, message after Apply | verified (render) / todo end-to-end |
 | 45 | Settings: move window between 100 % and 150 % monitors | Re-lays out crisply | todo |
 | 46 | Settings: Tab / Shift+Tab / Enter / Esc | Focus moves; Enter = OK; Esc = Cancel | todo |
+| 48 | Settings in dark mode: every page, check boxes, combo drop-downs, edits, focus rectangles (Tab) | Readable light-on-dark everywhere, no white patches | verified (render of all pages) / todo combo drop-down lists and focus visuals |
+| 49 | Change Theme in the combo, then Cancel / Apply | Previews instantly; Cancel keeps the saved theme next time | verified (live switch render) / todo end-to-end |
+| 50 | Theme "Follow Windows", switch Windows between light and dark while Settings is open | Window follows without reopening | todo |
 | 47 | Explorer shows the MercIt icon (all view sizes) and version on the Details tab | Icon and "MercIt screen capture and annotation 0.1.0" | verified (icon extracted, version read) |
 | 40 | GPU driver reset during capture (`dxcap -forcetdr` or driver update) | Session ends with a notification, next capture works | todo |

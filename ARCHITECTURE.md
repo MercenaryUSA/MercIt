@@ -175,6 +175,22 @@ form, then save atomically and apply (re-register shortcuts, startup registry,
 graphics-device policy). Shortcut conflicts are detected by actually
 registering each shortcut and are shown inline next to the field.
 
+### Dark mode
+
+The settings window follows the Theme setting (or Windows' app mode when set
+to "Follow Windows", including live `WM_SETTINGCHANGE` switches) using only
+documented APIs: `DWMWA_USE_IMMERSIVE_DARK_MODE` for the title bar,
+`SetWindowTheme` with Windows' built-in `DarkMode_Explorer` / `DarkMode_CFD`
+theme classes for buttons, lists, edits and combo boxes, and the
+`WM_CTLCOLOR*` messages for backgrounds and text. Themed check boxes keep
+black labels in dark mode unless undocumented uxtheme functions are called,
+so in dark mode they are custom-drawn (`NM_CUSTOMDRAW`): the box comes from
+the dark theme, the label is drawn in the light text colour, with focus and
+keyboard-cue handling. The background brush lives outside the app state so
+`WM_ERASEBKGND` can be answered even while a page switch holds that state
+(otherwise hidden controls leave unpainted patches). The system colour and
+folder pickers are Windows dialogs and follow Windows' own theme.
+
 ## Dependencies
 
 `windows` (and `windows-numerics`, already in its tree). No serde/toml crates:

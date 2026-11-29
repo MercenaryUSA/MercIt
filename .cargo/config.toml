@@ -1,0 +1,4 @@
+# Link the C runtime statically so mercit.exe runs on PCs without the
+# Visual C++ Redistributable (no VCRUNTIME140.dll dependency).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

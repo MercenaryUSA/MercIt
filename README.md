@@ -10,7 +10,8 @@ happens in one overlay; there's no separate editor window.
 - ~21 ms from hotkey to a visible frozen overlay (measured on a 4-monitor,
   25 MP desktop; see [ARCHITECTURE.md](ARCHITECTURE.md))
 - 0 % idle CPU, no polling, no keyboard hooks
-- ~440 KB portable executable, no installer, no admin rights
+- ~720 KB portable executable, no installer, no admin rights, no runtime to
+  install (the C runtime is linked in, see `.cargo/config.toml`)
 - No network access, no telemetry, no screenshot history, no temp files
 
 ## Build and run

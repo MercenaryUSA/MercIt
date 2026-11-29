@@ -200,7 +200,10 @@ folder pickers are Windows dialogs and follow Windows' own theme.
 `src/settings/toml.rs` implements the flat TOML subset MercIt needs (~200
 lines, tested, never fails hard). No async runtime, no GUI framework.
 
-Release binary: ~440 KB (LTO, `panic = "abort"`, stripped).
+Release binary: ~720 KB (LTO, `panic = "abort"`, stripped). The C runtime
+is linked statically (`.cargo/config.toml`, `+crt-static`), so the exe only
+depends on DLLs that ship with Windows and runs on PCs without the Visual C++
+Redistributable.
 
 ## Known performance concerns
 
